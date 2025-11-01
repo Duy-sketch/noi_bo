@@ -1,0 +1,169 @@
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/i2c.h"
+#include "driver/gpio.h"
+#include "driver/adc.h"
+#include "esp_log.h"
+#include "bme280.h"   // Driver cho BME280
+#include "ds3231.h"   // Driver cho DS3231
+
+static const char *TAG = "SMART_CLOCK";
+
+// --- Cấu hình GPIO và I2C (Kiểm tra lại sơ đồ của bạn) ---
+#define I2C_MASTER_SCL_IO           22    // Chân SCL I2C
+#define I2C_MASTER_SDA_IO           21    // Chân SDA I2C
+#define I2C_MASTER_NUM              I2C_NUM_0
+#define I2C_MASTER_FREQ_HZ          100000
+
+// Do chân SCL/SDA trùng với các chân GPIO khác trên DevKit, tôi chọn chân GPIO23 cho Buzzer
+#define BUZZER_GPIO_PIN             23
+
+// Chân LDR (Analog Input - thường là GPIO36/ADC1_CH0 trên DevKit V1)
+#define LDR_ADC_CHANNEL             ADC_CHANNEL_0 
+
+// Chân Nút Nhấn (Mô phỏng 3 nút: MODE, UP, OK/DOWN)
+#define BUTTON_MODE_GPIO            27
+#define BUTTON_UP_GPIO              26
+#define BUTTON_OK_GPIO              25
+
+// --- Khai báo thiết bị toàn cục ---
+bme280_t bme_dev;
+ds3231_t rtc_dev;
+
+// --- Khởi tạo I2C Master ---
+static esp_err_t i2c_master_init(void)
+{
+    i2c_config_t conf = {
+        .mode = I2C_MODE_MASTER,
+        .sda_io_num = I2C_MASTER_SDA_IO,
+        .scl_io_num = I2C_MASTER_SCL_IO,
+        .sda_pullup_en = GPIO_PULLUP_ENABLE,
+        .scl_pullup_en = GPIO_PULLUP_ENABLE,
+        .master.clk_speed = I2C_MASTER_FREQ_HZ,
+    };
+    i2c_param_config(I2C_MASTER_NUM, &conf);
+    return i2c_driver_install(I2C_MASTER_NUM, conf.mode, 0, 0, 0);
+}
+
+// --- Khởi tạo DS3231 RTC ---
+static esp_err_t ds3231_rtc_init(void)
+{
+    // Dùng hàm khởi tạo desc của driver ds3231
+    if (ds3231_init_desc(&rtc_dev, I2C_MASTER_NUM, I2C_MASTER_SDA_IO, I2C_MASTER_SCL_IO) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to init DS3231 descriptor.");
+        return ESP_FAIL;
+    }
+    
+    // Kiểm tra và cài đặt thời gian ban đầu (chỉ chạy lần đầu)
+    struct tm timeinfo;
+    if (ds3231_get_time(&rtc_dev, &timeinfo) != ESP_OK || timeinfo.tm_year < (2020 - 1900)) {
+        ESP_LOGW(TAG, "DS3231 time not set or invalid. Setting default time...");
+        
+        // Đặt thời gian mặc định (ví dụ: 1/11/2025 08:00:00)
+        timeinfo.tm_year = 2025 - 1900; 
+        timeinfo.tm_mon  = 10;          // Tháng 11 (0-11)
+        timeinfo.tm_mday = 1;
+        timeinfo.tm_hour = 8;
+        timeinfo.tm_min  = 0;
+        timeinfo.tm_sec  = 0;
+        ds3231_set_time(&rtc_dev, &timeinfo);
+    }
+
+    ESP_LOGI(TAG, "DS3231 RTC initialized.");
+    return ESP_OK;
+}
+
+// --- Khởi tạo BME280 Sensor ---
+static esp_err_t bme280_sensor_init(void)
+{
+    // Dùng hàm khởi tạo desc của driver bme280
+    if (bme280_init_desc(&bme_dev, BME280_I2C_ADDRESS_0, I2C_MASTER_NUM, I2C_MASTER_SDA_IO, I2C_MASTER_SCL_IO) != ESP_OK) {
+ESP_LOGE(TAG, "Failed to init BME280 descriptor. Check address/wiring.");
+        return ESP_FAIL;
+    }
+    
+    // Cài đặt chế độ đo
+    ESP_ERROR_CHECK(bme280_set_mode(&bme_dev, BME280_MODE_FORCED));
+    ESP_ERROR_CHECK(bme280_set_filter(&bme_dev, BME280_FILTER_OFF));
+    
+    ESP_LOGI(TAG, "BME280 Sensor initialized.");
+    return ESP_OK;
+}
+
+// --- Khởi tạo ADC (cho LDR) ---
+static void adc_init(void)
+{
+    // Cấu hình ADC1 với độ phân giải 12 bit và suy hao tối đa
+    adc1_config_width(ADC_WIDTH_BIT_12);
+    adc1_config_channel_atten(LDR_ADC_CHANNEL, ADC_ATTEN_DB_11);
+    ESP_LOGI(TAG, "ADC/LDR initialized on GPIO%d (ADC1_CH%d).", LDR_GPIO, LDR_ADC_CHANNEL);
+}
+
+// --- Khởi tạo Buzzer (GPIO) ---
+static void buzzer_init(void)
+{
+    gpio_reset_pin(BUZZER_GPIO_PIN);
+    gpio_set_direction(BUZZER_GPIO_PIN, GPIO_MODE_OUTPUT);
+    gpio_set_level(BUZZER_GPIO_PIN, 0);
+    ESP_LOGI(TAG, "Buzzer initialized on GPIO%d.", BUZZER_GPIO_PIN);
+}
+
+// Hàm đơn giản để phát tiếng bíp
+void play_beep(int duration_ms)
+{
+    gpio_set_level(BUZZER_GPIO_PIN, 1);
+    vTaskDelay(pdMS_TO_TICKS(duration_ms));
+    gpio_set_level(BUZZER_GPIO_PIN, 0);
+}
+
+// --- Khởi tạo Nút Nhấn (GPIO) ---
+static void buttons_init(void)
+{
+    const uint64_t button_pin_mask = (1ULL << BUTTON_MODE_GPIO) | (1ULL << BUTTON_UP_GPIO) | (1ULL << BUTTON_OK_GPIO);
+    gpio_config_t io_conf = {
+        .intr_type = GPIO_INTR_DISABLE, 
+        .mode = GPIO_MODE_INPUT,
+        .pin_bit_mask = button_pin_mask,
+        .pull_up_en = GPIO_PULLUP_ENABLE, // Kích hoạt pull-up
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+    };
+    gpio_config(&io_conf);
+    ESP_LOGI(TAG, "Buttons initialized.");
+}
+
+// --- Hàm chính của ứng dụng ---
+void app_main(void)
+{
+    // Khởi tạo tất cả các thiết bị
+    ESP_ERROR_CHECK(i2c_master_init());
+    ESP_ERROR_CHECK(ds3231_rtc_init());
+    ESP_ERROR_CHECK(bme280_sensor_init());
+    adc_init();
+    buzzer_init();
+    buttons_init();
+
+    // Báo hiệu khởi động thành công
+    play_beep(50);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    play_beep(50);
+
+    while (1) {
+        // --- 1. Đọc và In ra Thời gian (DS3231) ---
+        struct tm timeinfo;
+        if (ds3231_get_time(&rtc_dev, &timeinfo) == ESP_OK) {
+            ESP_LOGI(TAG, "🕰️ Time: %02d/%02d/%d %02d:%02d:%02d", 
+                timeinfo.tm_mday, timeinfo.tm_mon + 1, timeinfo.tm_year + 1900, 
+                timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
+        } else {
+            ESP_LOGE(TAG, "Failed to read time from DS3231.");
+        }
+
+        // --- 2. Đọc Dữ liệu Môi trường (BME280) ---
+        float temp, pressure, humidity;
+        // BME280 cần được đặt về chế độ FORCED trước mỗi lần đo
+        if (bme280_set_mode(&bme_dev, BME280_MODE_FORCED) == ESP_OK &&
+            bme280_read_data(&bme_dev, &temp, &pressure, &humidity) == ESP_OK) 
+        {
